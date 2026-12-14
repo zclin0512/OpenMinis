@@ -1,0 +1,319 @@
+name: Build original Open Minis for iPhone
+
+on:
+  workflow_dispatch:
+    inputs:
+      signing:
+        description: unsigned for later signing, ad-hoc for Apple-signed Release Testing
+        type: choice
+        options:
+          - unsigned
+          - ad-hoc
+        default: unsigned
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 120
+    env:
+      # OpenMinis/OpenMinis: ios-v1.17-beta-build16. Change deliberately after reviewing upstream.
+      SOURCE_SHA: 91901db77349579890c2449d607a19e93caf5274
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+    defaults:
+      run:
+        shell: bash
+        working-directory: upstream
+
+    steps:
+      - name: Checkout pinned Open Minis source
+        uses: actions/checkout@v5
+        with:
+          repository: OpenMinis/OpenMinis
+          ref: ${{ env.SOURCE_SHA }}
+          path: upstream
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Set up Go for rclone
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: upstream/deps/rclone-mobile/go.mod
+          cache: false
+
+      - name: Set up Xcode and native tools
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(uname -m)" = arm64
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          if ! xcrun -sdk iphoneos metal --version; then
+            xcodebuild -downloadComponent MetalToolchain
+            xcrun -sdk iphoneos metal --version
+          fi
+          for package in ninja llvm libarchive pkg-config; do
+            if [[ -z "$(brew list --versions "$package" 2>/dev/null || true)" ]]; then
+              brew install "$package"
+            fi
+          done
+          python3 -m venv "$RUNNER_TEMP/minis-build-venv"
+          "$RUNNER_TEMP/minis-build-venv/bin/python" -m pip install meson
+          printf '%s\n' "$RUNNER_TEMP/minis-build-venv/bin" >> "$GITHUB_PATH"
+          cp src/ios/Configs/ProviderCustomization.xcconfig.example \
+             src/ios/Configs/ProviderCustomization.xcconfig
+
+      - name: Build iSH, Alpine and other native dependencies
+        run: |
+          ./deps/build_lame.sh
+          ./deps/build_ffmpeg.sh
+          ./deps/build_ish.sh
+          ./deps/prepare_alpine_rootfs.sh
+          ./deps/build_rclone_ios.sh
+          test -s deps/libs/libish.a
+          test -s deps/resources/alpine-rootfs.zip
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+
+      - name: Create unsigned device IPA
+        if: inputs.signing == 'unsigned'
+        run: |
+          xcodebuild -project src/ios/Minis.xcodeproj -scheme Minis \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/minis-build" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+          app="$RUNNER_TEMP/minis-build/Build/Products/Release-iphoneos/Minis.app"
+          test -s "$app/alpine-rootfs.zip"
+          stage="$RUNNER_TEMP/unsigned-ipa"
+          mkdir -p "$stage/Payload"
+          ditto "$app" "$stage/Payload/Minis.app"
+          ditto -c -k --keepParent "$stage/Payload" \
+            "$GITHUB_WORKSPACE/dist/OpenMinis-unsigned.ipa"
+
+      - name: Import Ad Hoc signing assets
+        if: inputs.signing == 'ad-hoc'
+        env:
+          APPLE_TEAM_ID: ${{ vars.OPENMINIS_TEAM_ID }}
+          APP_BUNDLE_ID: ${{ vars.OPENMINIS_BUNDLE_ID }}
+          P12_BASE64: ${{ secrets.OPENMINIS_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.OPENMINIS_P12_PASSWORD }}
+          PROFILE_APP: ${{ secrets.OPENMINIS_PROFILE_APP }}
+          PROFILE_SHARE: ${{ secrets.OPENMINIS_PROFILE_SHARE }}
+          PROFILE_WIDGET: ${{ secrets.OPENMINIS_PROFILE_WIDGET }}
+          PROFILE_FILE_PROVIDER: ${{ secrets.OPENMINIS_PROFILE_FILE_PROVIDER }}
+        run: |
+          : "${P12_BASE64:?Set OPENMINIS_P12_BASE64}"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
+          keychain="$RUNNER_TEMP/openminis-signing.keychain-db"
+          certificate="$(mktemp "$RUNNER_TEMP/minis-cert.XXXXXX")"
+          trap 'rm -f "$certificate"' EXIT
+          printf '%s' "$P12_BASE64" | base64 -D > "$certificate"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$keychain"
+          security set-keychain-settings -lut 7200 "$keychain"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$keychain"
+          security list-keychains -d user -s "$keychain"
+          security import "$certificate" -k "$keychain" -f pkcs12 -P "$P12_PASSWORD" \
+            -T /usr/bin/codesign -T /usr/bin/security
+          security set-key-partition-list -S apple-tool:,apple: -s \
+            -k "$KEYCHAIN_PASSWORD" "$keychain" >/dev/null
+          security find-identity -v -p codesigning "$keychain" | grep -q 'Apple Distribution:'
+
+          python3 - <<'PY'
+          import base64
+          import datetime
+          import os
+          import pathlib
+          import plistlib
+          import re
+          import subprocess
+          import tempfile
+
+          ios = pathlib.Path("src/ios")
+          original_id = "com.openminis.app"
+          team = os.environ["APPLE_TEAM_ID"]
+          bundle = os.environ["APP_BUNDLE_ID"]
+          if not re.fullmatch(r"[A-Z0-9]{10}", team):
+              raise SystemExit("Set OPENMINIS_TEAM_ID to the 10-character Apple Team ID.")
+          if not re.fullmatch(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+", bundle) or bundle == original_id:
+              raise SystemExit("Set OPENMINIS_BUNDLE_ID to your registered reverse-DNS identifier.")
+
+          profile_dir = pathlib.Path.home() / "Library/Developer/Xcode/UserData/Provisioning Profiles"
+          profile_dir.mkdir(parents=True, exist_ok=True)
+          profile_inputs = {
+              "": "PROFILE_APP",
+              ".ShareExtension": "PROFILE_SHARE",
+              ".AgentWidget": "PROFILE_WIDGET",
+              ".FileProvider": "PROFILE_FILE_PROVIDER",
+          }
+          profile_ids = {}
+          shared_devices = None
+          for suffix, secret_name in profile_inputs.items():
+              bundle_id = bundle + suffix
+              encoded = "".join(os.environ.get(secret_name, "").split())
+              if not encoded:
+                  raise SystemExit(f"Missing {secret_name} for {bundle_id}.")
+              profile_bytes = base64.b64decode(encoded, validate=True)
+              with tempfile.NamedTemporaryFile(suffix=".mobileprovision") as profile_file:
+                  profile_file.write(profile_bytes)
+                  profile_file.flush()
+                  profile = plistlib.loads(subprocess.check_output(
+                      ["security", "cms", "-D", "-i", profile_file.name]
+                  ))
+              entitlements = profile["Entitlements"]
+              devices = set(profile.get("ProvisionedDevices", []))
+              if not devices or entitlements.get("get-task-allow", False):
+                  raise SystemExit(f"{bundle_id}: expected an Ad Hoc distribution profile.")
+              if team not in profile.get("TeamIdentifier", []):
+                  raise SystemExit(f"{bundle_id}: wrong team on the provisioning profile.")
+              prefixes = profile.get("ApplicationIdentifierPrefix", [])
+              if entitlements.get("application-identifier") not in {
+                  f"{prefix}.{bundle_id}" for prefix in prefixes
+              }:
+                  raise SystemExit(f"{bundle_id}: profile must match the explicit App ID.")
+              if f"group.{bundle}" not in entitlements.get("com.apple.security.application-groups", []):
+                  raise SystemExit(f"{bundle_id}: add group.{bundle} to this App ID and recreate the profile.")
+              if profile["ExpirationDate"] <= datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None):
+                  raise SystemExit(f"{bundle_id}: provisioning profile has expired.")
+              shared_devices = devices if shared_devices is None else shared_devices & devices
+              profile_id = profile["UUID"]
+              (profile_dir / f"{profile_id}.mobileprovision").write_bytes(profile_bytes)
+              profile_ids[bundle_id] = profile_id
+          if not shared_devices:
+              raise SystemExit("All four profiles must include at least one common registered iPhone.")
+
+          # Keep App Group, iCloud container, extension IDs and runtime references aligned.
+          for path in ios.rglob("*"):
+              if path.suffix in {".swift", ".plist", ".entitlements", ".m", ".mm", ".h"} and path.is_file():
+                  original = path.read_bytes()
+                  updated = original.replace(original_id.encode(), bundle.encode())
+                  if updated != original:
+                      path.write_bytes(updated)
+
+          main_entitlements = ios / "Minis.entitlements"
+          entitlements = plistlib.loads(main_entitlements.read_bytes())
+          if "aps-environment" in entitlements:
+              entitlements["aps-environment"] = "production"
+              main_entitlements.write_bytes(plistlib.dumps(entitlements))
+
+          project = ios / "Minis.xcodeproj/project.pbxproj"
+          project_text = project.read_text().replace(original_id, bundle)
+          config_pattern = re.compile(r"(\t\t\tbuildSettings = \{\n)(.*?)(\n\t\t\t\};)", re.S)
+          configured = set()
+
+          def set_manual_signing(match):
+              settings = match[2]
+              found = re.search(r"^\s*PRODUCT_BUNDLE_IDENTIFIER = ([^;]+);", settings, re.M)
+              bundle_id = found[1].strip('"') if found else None
+              if bundle_id not in profile_ids:
+                  return match[0]
+              settings = re.sub(
+                  r"^\s*(?:CODE_SIGN_STYLE|CODE_SIGN_IDENTITY|DEVELOPMENT_TEAM|PROVISIONING_PROFILE_SPECIFIER) = [^;]*;\n",
+                  "",
+                  settings + "\n",
+                  flags=re.M,
+              ).rstrip("\n")
+              signing_settings = [
+                  "CODE_SIGN_STYLE = Manual;",
+                  'CODE_SIGN_IDENTITY = "Apple Distribution";',
+                  f"DEVELOPMENT_TEAM = {team};",
+                  f'PROVISIONING_PROFILE_SPECIFIER = "{profile_ids[bundle_id]}";',
+              ]
+              configured.add(bundle_id)
+              return match[1] + settings + "".join(f"\n\t\t\t\t{item}" for item in signing_settings) + match[3]
+
+          updated_project = config_pattern.sub(set_manual_signing, project_text)
+          if configured != set(profile_ids):
+              raise SystemExit("Could not configure all four targets. Check the pinned Xcode project.")
+          project.write_text(updated_project)
+
+          export_options = {
+              "method": "release-testing",
+              "destination": "export",
+              "signingStyle": "manual",
+              "signingCertificate": "Apple Distribution",
+              "teamID": team,
+              "provisioningProfiles": profile_ids,
+              "manageAppVersionAndBuildNumber": False,
+              "thinning": "<none>",
+          }
+          options_path = pathlib.Path(os.environ["RUNNER_TEMP"]) / "MinisExportOptions.plist"
+          options_path.write_bytes(plistlib.dumps(export_options))
+          PY
+
+      - name: Archive and export signed IPA
+        if: inputs.signing == 'ad-hoc'
+        run: |
+          archive="$RUNNER_TEMP/Minis.xcarchive"
+          export_dir="$RUNNER_TEMP/minis-export"
+          xcodebuild -project src/ios/Minis.xcodeproj -scheme Minis \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -archivePath "$archive" archive
+          xcodebuild -exportArchive -archivePath "$archive" \
+            -exportPath "$export_dir" \
+            -exportOptionsPlist "$RUNNER_TEMP/MinisExportOptions.plist"
+
+          shopt -s nullglob
+          ipas=("$export_dir"/*.ipa)
+          test "${#ipas[@]}" -eq 1
+          ditto -x -k "${ipas[0]}" "$RUNNER_TEMP/minis-signed-check"
+          app="$RUNNER_TEMP/minis-signed-check/Payload/Minis.app"
+          codesign --verify --deep --strict "$app"
+          for bundle in "$app" "$app"/PlugIns/*.appex; do
+            test -s "$bundle/embedded.mobileprovision"
+          done
+          cp "${ipas[0]}" "$GITHUB_WORKSPACE/dist/OpenMinis-ad-hoc.ipa"
+
+      - name: Verify IPA and produce checksums
+        env:
+          SIGNING_MODE: ${{ inputs.signing }}
+        run: |
+          cd "$GITHUB_WORKSPACE/dist"
+          ipa="OpenMinis-$SIGNING_MODE.ipa"
+          unzip -tq "$ipa"
+          python3 - "$ipa" "$SOURCE_SHA" "$GITHUB_STEP_SUMMARY" <<'PY'
+          import io
+          import plistlib
+          import sys
+          import zipfile
+
+          ipa_name, commit, summary = sys.argv[1:]
+          app = "Payload/Minis.app/"
+          with zipfile.ZipFile(ipa_name) as ipa:
+              info = plistlib.loads(ipa.read(app + "Info.plist"))
+              with zipfile.ZipFile(io.BytesIO(ipa.read(app + "alpine-rootfs.zip"))) as rootfs:
+                  if not rootfs.namelist() or rootfs.testzip():
+                      raise SystemExit("Alpine root filesystem is missing or corrupt.")
+              extensions = [
+                  name for name in ipa.namelist()
+                  if name.startswith(app + "PlugIns/") and name.endswith(".appex/Info.plist")
+              ]
+              if len(extensions) != 3:
+                  raise SystemExit(f"Expected three app extensions, found {len(extensions)}.")
+          with open(summary, "a", encoding="utf-8") as handle:
+              handle.write(
+                  f"### {ipa_name}\n\n"
+                  f"- Source commit: `{commit}`\n"
+                  f"- Bundle ID: `{info['CFBundleIdentifier']}`\n"
+                  f"- iOS minimum: `{info['MinimumOSVersion']}`\n"
+                  "- Alpine root filesystem validated inside the IPA.\n"
+              )
+          PY
+          shasum -a 256 "$ipa" > SHA256SUMS.txt
+          printf '%s\n' "$SOURCE_SHA" > SOURCE_COMMIT.txt
+
+      - name: Upload downloadable IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenMinis-iOS-${{ inputs.signing }}
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+      - name: Remove temporary signing keychain
+        if: always() && inputs.signing == 'ad-hoc'
+        run: |
+          keychain="$RUNNER_TEMP/openminis-signing.keychain-db"
+          if [[ -f "$keychain" ]]; then
+            security delete-keychain "$keychain"
+          fi
